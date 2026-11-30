@@ -454,165 +454,296 @@ async fn collect_opensky_with<C: OpenskyCollectApi>(
         cache_fleet = cache_hexes.len(),
         ingest = ingest_hexes.len(),
         cap = opts.max_flights_credits,
-        "opensky collect via /flights/all newest-first (not gated on seen_airborne)"
+        "opensky collect via /flights/all; backlog oldest-first once yesterday is complete"
     );
 
-    let mut date = newest;
     let mut tracks_exhausted = false;
-    loop {
-        if db.flights_all_day_complete(date, FLIGHTS_ALL_SLICES_PER_DAY)? {
-            info!(%date, "flights/all day already complete");
-            match date.pred_opt() {
-                Some(prev) if oldest.map(|f| prev >= f).unwrap_or(true) => {
-                    date = prev;
-                    continue;
-                }
-                _ => break,
-            }
+    if !db.flights_all_day_complete(newest, FLIGHTS_ALL_SLICES_PER_DAY)? {
+        match collect_one_day(
+            client,
+            opts,
+            &db,
+            &airports,
+            &by_hex,
+            &cache_hexes,
+            &ingest_hexes,
+            mark_complete,
+            &fetched_at,
+            newest,
+            true,
+            &mut report,
+            &mut tracks_exhausted,
+        )
+        .await?
+        {
+            DayStop::HaltRun | DayStop::StopWalk => return Ok(report),
+            DayStop::Done => {}
         }
+    }
 
-        let slices_done = db.flights_all_slices_done(date)?;
-        let uncached = uncached_incomplete_slice_count(&opts.cache_dir, date, &db)?;
-        let remaining = remaining_flights_credits(&report, opts.max_flights_credits);
-        if skip_unaffordable_never_started(date == newest, slices_done, remaining, uncached) {
-            info!(
-                %date,
-                remaining,
-                need = FLIGHTS_ALL_DAY_CREDITS,
-                "leftover flights credits cannot buy a whole never-started UTC day"
-            );
-            break;
-        }
-
-        let slices = utc_day_two_hour_slices(date);
-        let mut halted = false;
-        for (slice_idx, (begin, end_ts)) in slices.into_iter().enumerate() {
-            let slice_idx = slice_idx as u32;
-            if db.flights_all_slice_complete(date, slice_idx)? {
-                continue;
-            }
-            let cache_path = flights_all_slice_cache_path(&opts.cache_dir, date, slice_idx);
-            let tracks_path = flights_all_tracks_cache_path(&opts.cache_dir, date, slice_idx);
-            let (mut flights, from_cache) = if cache_path.exists() {
-                let raw = read_gzip_cache(&cache_path)?;
-                (crate::opensky::parse_flights(&raw)?, true)
-            } else {
-                if report
-                    .estimated_flights_credits
-                    .saturating_add(FLIGHTS_ALL_SLICE_CREDITS)
-                    > opts.max_flights_credits
-                {
-                    warn!(
-                        used = report.estimated_flights_credits,
-                        cap = opts.max_flights_credits,
-                        "max-flights-credits reached; stopping"
-                    );
-                    db.set_flights_all_error(date, "max-flights-credits cap")?;
-                    halted = true;
-                    break;
-                }
-                report.flights_calls += 1;
-                report.estimated_flights_credits += FLIGHTS_ALL_SLICE_CREDITS;
-                match client.get_flights_all(begin, end_ts).await? {
-                    (OpenskyOutcome::Ok { data, credit }, bytes, elapsed_ms) => {
-                        info!(
-                            %date,
-                            slice = slice_idx,
-                            n = data.len(),
-                            bytes,
-                            elapsed_ms,
-                            remaining = ?credit.remaining,
-                            "opensky flights/all"
-                        );
-                        if opts.min_flights_all_slice_n > 0
-                            && !data.is_empty()
-                            && data.len() < opts.min_flights_all_slice_n
-                        {
-                            let msg = format!(
-                                "flights/all thin n={} min={}",
-                                data.len(),
-                                opts.min_flights_all_slice_n
-                            );
-                            warn!(%date, slice = slice_idx, %msg);
-                            db.set_flights_all_error(date, &msg)?;
-                            continue;
-                        }
-                        let filtered = filter_flights_to_fleet(&data, &cache_hexes);
-                        let json = serde_json::to_vec(&filtered)?;
-                        write_gzip_cache(&cache_path, &json)?;
-                        (filtered, false)
-                    }
-                    (OpenskyOutcome::NotFound { credit }, ..) => {
-                        info!(
-                            %date,
-                            slice = slice_idx,
-                            remaining = ?credit.remaining,
-                            "opensky flights/all 404"
-                        );
-                        write_gzip_cache(&cache_path, b"[]")?;
-                        report.days_not_found += 1;
-                        (Vec::new(), false)
-                    }
-                    (OpenskyOutcome::RateLimited { credit }, ..) => {
-                        let msg = format!("flights/all HTTP 429 remaining={:?}", credit.remaining);
-                        warn!(%date, slice = slice_idx, %msg);
-                        db.set_flights_all_error(date, &msg)?;
-                        report.hexes_stopped_on_error += 1;
-                        return Ok(report);
-                    }
-                    (other, ..) => {
-                        let msg = other
-                            .error_message()
-                            .unwrap_or_else(|| "opensky flights/all failed".into());
-                        warn!(%date, slice = slice_idx, %msg);
-                        db.set_flights_all_error(date, &msg)?;
-                        report.hexes_stopped_on_error += 1;
-                        return Ok(report);
-                    }
-                }
-            };
-            flights = filter_flights_to_fleet(&flights, &ingest_hexes);
-            if from_cache {
-                report.days_from_cache += 1;
-                info!(%date, slice = slice_idx, n = flights.len(), "flights/all slice from cache");
-            }
-            match ingest_filtered_opensky_slice(
+    if !db.flights_all_day_complete(newest, FLIGHTS_ALL_SLICES_PER_DAY)? {
+        // Yesterday is still open (a tracks 429 left a slice unmarked). Keep
+        // walking newer-first so the rest of the flights bucket is still fetched.
+        let mut date = match newest.pred_opt() {
+            Some(prev) if oldest.map(|f| prev >= f).unwrap_or(true) => prev,
+            _ => return Ok(report),
+        };
+        loop {
+            match collect_one_day(
                 client,
+                opts,
                 &db,
-                &by_hex,
-                &flights,
                 &airports,
-                opts.tracks_fallback,
+                &by_hex,
+                &cache_hexes,
+                &ingest_hexes,
+                mark_complete,
                 &fetched_at,
-                &tracks_path,
+                date,
+                false,
                 &mut report,
                 &mut tracks_exhausted,
             )
             .await?
             {
-                SliceHalt::Defer(msg) => {
-                    db.set_flights_all_error(date, &msg)?;
-                }
-                SliceHalt::Continue => {
-                    if mark_complete {
-                        db.mark_flights_all_slice_ok(date, slice_idx)?;
+                DayStop::HaltRun | DayStop::StopWalk => return Ok(report),
+                DayStop::Done => {}
+            }
+            match date.pred_opt() {
+                Some(prev) if oldest.map(|f| prev >= f).unwrap_or(true) => date = prev,
+                _ => break,
+            }
+        }
+        return Ok(report);
+    }
+
+    let backlog = backlog_dates_oldest_first(&db, opts, &report, newest, oldest)?;
+    for date in backlog {
+        if tracks_exhausted {
+            info!("tracks bucket exhausted; leaving later backlog days unstamped");
+            break;
+        }
+        match collect_one_day(
+            client,
+            opts,
+            &db,
+            &airports,
+            &by_hex,
+            &cache_hexes,
+            &ingest_hexes,
+            mark_complete,
+            &fetched_at,
+            date,
+            false,
+            &mut report,
+            &mut tracks_exhausted,
+        )
+        .await?
+        {
+            DayStop::HaltRun | DayStop::StopWalk => return Ok(report),
+            DayStop::Done => {}
+        }
+    }
+    Ok(report)
+}
+
+enum DayStop {
+    Done,
+    HaltRun,
+    StopWalk,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_one_day<C: OpenskyCollectApi>(
+    client: &C,
+    opts: &CollectOptions,
+    db: &JournalDb,
+    airports: &AirportIndex,
+    by_hex: &HashMap<String, FleetRow>,
+    cache_hexes: &HashSet<String>,
+    ingest_hexes: &HashSet<String>,
+    mark_complete: bool,
+    fetched_at: &str,
+    date: NaiveDate,
+    is_newest: bool,
+    report: &mut CollectReport,
+    tracks_exhausted: &mut bool,
+) -> Result<DayStop> {
+    if db.flights_all_day_complete(date, FLIGHTS_ALL_SLICES_PER_DAY)? {
+        info!(%date, "flights/all day already complete");
+        return Ok(DayStop::Done);
+    }
+
+    let slices_done = db.flights_all_slices_done(date)?;
+    let uncached = uncached_incomplete_slice_count(&opts.cache_dir, date, db)?;
+    let remaining = remaining_flights_credits(report, opts.max_flights_credits);
+    if skip_unaffordable_never_started(is_newest, slices_done, remaining, uncached) {
+        info!(
+            %date,
+            remaining,
+            need = FLIGHTS_ALL_DAY_CREDITS,
+            "leftover flights credits cannot buy a whole never-started UTC day"
+        );
+        return Ok(DayStop::StopWalk);
+    }
+
+    let slices = utc_day_two_hour_slices(date);
+    for (slice_idx, (begin, end_ts)) in slices.into_iter().enumerate() {
+        let slice_idx = slice_idx as u32;
+        if db.flights_all_slice_complete(date, slice_idx)? {
+            continue;
+        }
+        let cache_path = flights_all_slice_cache_path(&opts.cache_dir, date, slice_idx);
+        let tracks_path = flights_all_tracks_cache_path(&opts.cache_dir, date, slice_idx);
+        let (mut flights, from_cache) = if cache_path.exists() {
+            let raw = read_gzip_cache(&cache_path)?;
+            (crate::opensky::parse_flights(&raw)?, true)
+        } else {
+            if report
+                .estimated_flights_credits
+                .saturating_add(FLIGHTS_ALL_SLICE_CREDITS)
+                > opts.max_flights_credits
+            {
+                warn!(
+                    used = report.estimated_flights_credits,
+                    cap = opts.max_flights_credits,
+                    "max-flights-credits reached; stopping"
+                );
+                db.set_flights_all_error(date, "max-flights-credits cap")?;
+                return Ok(DayStop::HaltRun);
+            }
+            report.flights_calls += 1;
+            report.estimated_flights_credits += FLIGHTS_ALL_SLICE_CREDITS;
+            match client.get_flights_all(begin, end_ts).await? {
+                (OpenskyOutcome::Ok { data, credit }, bytes, elapsed_ms) => {
+                    info!(
+                        %date,
+                        slice = slice_idx,
+                        n = data.len(),
+                        bytes,
+                        elapsed_ms,
+                        remaining = ?credit.remaining,
+                        "opensky flights/all"
+                    );
+                    if opts.min_flights_all_slice_n > 0
+                        && !data.is_empty()
+                        && data.len() < opts.min_flights_all_slice_n
+                    {
+                        let msg = format!(
+                            "flights/all thin n={} min={}",
+                            data.len(),
+                            opts.min_flights_all_slice_n
+                        );
+                        warn!(%date, slice = slice_idx, %msg);
+                        db.set_flights_all_error(date, &msg)?;
+                        continue;
                     }
+                    let filtered = filter_flights_to_fleet(&data, cache_hexes);
+                    let json = serde_json::to_vec(&filtered)?;
+                    write_gzip_cache(&cache_path, &json)?;
+                    (filtered, false)
+                }
+                (OpenskyOutcome::NotFound { credit }, ..) => {
+                    info!(
+                        %date,
+                        slice = slice_idx,
+                        remaining = ?credit.remaining,
+                        "opensky flights/all 404"
+                    );
+                    write_gzip_cache(&cache_path, b"[]")?;
+                    report.days_not_found += 1;
+                    (Vec::new(), false)
+                }
+                (OpenskyOutcome::RateLimited { credit }, ..) => {
+                    let msg = format!("flights/all HTTP 429 remaining={:?}", credit.remaining);
+                    warn!(%date, slice = slice_idx, %msg);
+                    db.set_flights_all_error(date, &msg)?;
+                    report.hexes_stopped_on_error += 1;
+                    return Ok(DayStop::HaltRun);
+                }
+                (other, ..) => {
+                    let msg = other
+                        .error_message()
+                        .unwrap_or_else(|| "opensky flights/all failed".into());
+                    warn!(%date, slice = slice_idx, %msg);
+                    db.set_flights_all_error(date, &msg)?;
+                    report.hexes_stopped_on_error += 1;
+                    return Ok(DayStop::HaltRun);
+                }
+            }
+        };
+        flights = filter_flights_to_fleet(&flights, ingest_hexes);
+        if from_cache {
+            report.days_from_cache += 1;
+            info!(%date, slice = slice_idx, n = flights.len(), "flights/all slice from cache");
+        }
+        match ingest_filtered_opensky_slice(
+            client,
+            db,
+            by_hex,
+            &flights,
+            airports,
+            opts.tracks_fallback,
+            fetched_at,
+            &tracks_path,
+            report,
+            tracks_exhausted,
+        )
+        .await?
+        {
+            SliceHalt::Defer(msg) => {
+                db.set_flights_all_error(date, &msg)?;
+            }
+            SliceHalt::Continue => {
+                if mark_complete {
+                    db.mark_flights_all_slice_ok(date, slice_idx)?;
                 }
             }
         }
-        if halted {
-            return Ok(report);
-        }
-        if mark_complete && db.flights_all_day_complete(date, FLIGHTS_ALL_SLICES_PER_DAY)? {
-            report.days_ok += 1;
-            info!(%date, "flights/all day complete");
+    }
+    if mark_complete && db.flights_all_day_complete(date, FLIGHTS_ALL_SLICES_PER_DAY)? {
+        report.days_ok += 1;
+        info!(%date, "flights/all day complete");
+    }
+    Ok(DayStop::Done)
+}
+
+/// Incomplete days at or before yesterday's predecessor, oldest first.
+/// A day with no slice row and no flight gzip is the archive floor. Stop there.
+/// Those days look affordable (a full day is 360 credits, and the cap is still
+/// mostly unused), so continuing would walk every older date to `NaiveDate::MIN`.
+fn backlog_dates_oldest_first(
+    db: &JournalDb,
+    opts: &CollectOptions,
+    report: &CollectReport,
+    newest: NaiveDate,
+    oldest: Option<NaiveDate>,
+) -> Result<Vec<NaiveDate>> {
+    let mut date = match newest.pred_opt() {
+        Some(prev) if oldest.map(|f| prev >= f).unwrap_or(true) => prev,
+        _ => return Ok(Vec::new()),
+    };
+    let mut found = Vec::new();
+    loop {
+        if !db.flights_all_day_complete(date, FLIGHTS_ALL_SLICES_PER_DAY)? {
+            let slices_done = db.flights_all_slices_done(date)?;
+            let uncached = uncached_incomplete_slice_count(&opts.cache_dir, date, db)?;
+            let remaining = remaining_flights_credits(report, opts.max_flights_credits);
+            if slices_done == 0 && uncached == FLIGHTS_ALL_SLICES_PER_DAY {
+                break;
+            }
+            if skip_unaffordable_never_started(false, slices_done, remaining, uncached) {
+                break;
+            }
+            found.push(date);
         }
         match date.pred_opt() {
             Some(prev) if oldest.map(|f| prev >= f).unwrap_or(true) => date = prev,
             _ => break,
         }
     }
-    Ok(report)
+    found.reverse();
+    Ok(found)
 }
 
 enum SliceHalt {
@@ -850,6 +981,34 @@ mod tests {
         );
         assert!(skip_unaffordable_never_started(false, 0, 359, 12));
         assert!(!skip_unaffordable_never_started(false, 0, 360, 12));
+    }
+
+    #[test]
+    fn backlog_stops_at_the_first_day_with_no_flight_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let journal = dir.path().join("trips.sqlite");
+        let yesterday = NaiveDate::from_ymd_opt(2024, 1, 17).unwrap();
+        let incomplete = NaiveDate::from_ymd_opt(2024, 1, 16).unwrap();
+        let db = JournalDb::open(&journal).unwrap();
+        for i in 0..FLIGHTS_ALL_SLICES_PER_DAY {
+            db.mark_flights_all_slice_ok(yesterday, i).unwrap();
+        }
+        write_gzip_cache(&flights_all_slice_cache_path(&cache, incomplete, 0), b"[]").unwrap();
+        let mut opts = collect_opts_range(
+            &cache,
+            &journal,
+            incomplete,
+            yesterday,
+            4 * FLIGHTS_ALL_DAY_CREDITS,
+            Vec::new(),
+            true,
+        );
+        opts.from = None;
+        let found =
+            backlog_dates_oldest_first(&db, &opts, &CollectReport::default(), yesterday, None)
+                .unwrap();
+        assert_eq!(found, vec![incomplete]);
     }
 
     #[test]
@@ -1360,6 +1519,89 @@ mod tests {
         );
         assert!(!db.flights_all_day_complete(newer, 12).unwrap());
         assert!(!db.flights_all_day_complete(older, 12).unwrap());
+    }
+
+    #[tokio::test]
+    async fn collect_backlog_spends_tracks_on_oldest_day_then_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let journal = dir.path().join("trips.sqlite");
+        let oldest = NaiveDate::from_ymd_opt(2024, 1, 14).unwrap();
+        let middle = NaiveDate::from_ymd_opt(2024, 1, 15).unwrap();
+        let later = NaiveDate::from_ymd_opt(2024, 1, 16).unwrap();
+        let yesterday = NaiveDate::from_ymd_opt(2024, 1, 17).unwrap();
+        let flights = crate::opensky::parse_flights(
+            br#"[{"icao24":"abcdef","firstSeen":1705276800,"lastSeen":1705280400}]"#,
+        )
+        .unwrap();
+        let json = serde_json::to_vec(&flights).unwrap();
+        for date in [oldest, middle, later] {
+            write_gzip_cache(&flights_all_slice_cache_path(&cache, date, 0), &json).unwrap();
+        }
+        let mut db = JournalDb::open(&journal).unwrap();
+        let fleet = crate::fleet::FleetQuery {
+            rows: vec![fleet_row("abcdef")],
+            skipped_empty_icao24: 0,
+            snapshot_as_of: "2026-08-31".into(),
+        };
+        db.replace_fleet_snapshot(&fleet.rows, &fleet.snapshot_as_of)
+            .unwrap();
+        for i in 0..12 {
+            db.mark_flights_all_slice_ok(yesterday, i).unwrap();
+        }
+        let mut script = std::collections::VecDeque::new();
+        script.push_back(OpenskyOutcome::RateLimited {
+            credit: tracks_credit(),
+        });
+        let fake = FakeOpensky {
+            flights_payload: Vec::new(),
+            flights_http: std::sync::atomic::AtomicU32::new(0),
+            fail_on_flights_http: None,
+            repeat_flights_payload: false,
+            tracks: std::sync::Mutex::new(script),
+            tracks_http: std::sync::atomic::AtomicU32::new(0),
+        };
+        let opts = collect_opts_range(
+            &cache,
+            &journal,
+            oldest,
+            yesterday,
+            4 * FLIGHTS_ALL_DAY_CREDITS,
+            Vec::new(),
+            true,
+        );
+        let r = collect_opensky_with(
+            &fake,
+            &opts,
+            fleet,
+            JournalDb::open(&journal).unwrap(),
+            AirportIndex::empty(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r.flights_calls, 11,
+            "only the uncached slices of the oldest day are fetched"
+        );
+        assert_eq!(r.tracks_calls, 1, "the tracks call lands on the oldest day");
+        assert!(flights_all_slice_cache_path(&cache, oldest, 0).exists());
+        assert!(flights_all_slice_cache_path(&cache, middle, 0).exists());
+        assert!(flights_all_slice_cache_path(&cache, later, 0).exists());
+        let db = JournalDb::open(&journal).unwrap();
+        assert!(db.flights_all_day_complete(yesterday, 12).unwrap());
+        assert!(
+            !db.flights_all_slice_complete(oldest, 0).unwrap(),
+            "the slice that 429'd stays unmarked"
+        );
+        assert_eq!(db.flights_all_slices_done(middle).unwrap(), 0);
+        assert_eq!(db.flights_all_slices_done(later).unwrap(), 0);
+        let errors = db.status(&journal).unwrap().flights_all_errors;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].0, oldest.to_string());
+        assert!(
+            errors[0].1.contains("429"),
+            "later backlog days must not be re-stamped: {errors:?}"
+        );
     }
 
     #[tokio::test]

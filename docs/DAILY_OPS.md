@@ -21,7 +21,7 @@ Operator logs: `tracing` on stderr → journald (`SyslogIdentifier` matches the 
 | Job | Unit | Behavior |
 |---|---|---|
 | **Watch** | `adsb-trip-journal-watch.service` | **Optional** diagnostic; `install.sh` does **not** enable it. Long-running `/states/all` every 10 min. icao24-filtered calls cost **4** states-credits each (not serial-only 1). Fleet is chunked by 80 hexes, so ~331 hexes = 5 calls ≈ **20** credits/poll. Record `seen_airborne` for today UTC (collect does not use this as an allow-list or resume signal). Reloads the mapping fleet each poll. Enable by hand for a “who is up” poll. |
-| **Collect** | `adsb-trip-journal-collect.timer` | Daily **06:00 UTC** + up to 15 min jitter. Twelve `GET /flights/all` slices for yesterday UTC, then leftover flights credits walk **newest-first** over never-started or incomplete days (no 90-day floor). A never-started historical day starts only when remaining ≥ **360**; incomplete days resume. Filter to the mapped fleet; persist fleet-filtered JSON. Day complete only after 12/12. Host cap `OPENSKY_MAX_FLIGHTS_CREDITS` **3600** (~10 UTC days/run, ~400 slack). CLI/laptop default **800**. `install.sh` does not overwrite an existing env file. |
+| **Collect** | `adsb-trip-journal-collect.timer` | Daily **06:00 UTC** + up to 15 min jitter. Twelve `GET /flights/all` slices for yesterday UTC, then leftover flights credits resume incomplete days **oldest-first** (no 90-day floor). A never-started historical day starts only when remaining ≥ **360**; incomplete days resume. Filter to the mapped fleet; persist fleet-filtered JSON. Day complete only after 12/12. Host cap `OPENSKY_MAX_FLIGHTS_CREDITS` **3600** (~10 UTC days/run, ~400 slack). CLI/laptop default **800**. `install.sh` does not overwrite an existing env file. |
 
 ### Freshness
 
@@ -58,7 +58,7 @@ Units in [`deploy/systemd/`](../deploy/systemd/):
 
 Config: `/opt/adsb-trip-journal/etc/adsb-trip-journal.env` (from [`deploy/adsb-trip-journal.env.example`](../deploy/adsb-trip-journal.env.example), **chmod 600**). Install does not overwrite an existing env file.
 
-First collect after a new install covers yesterday via `/flights/all`, then walks **newest-first** over never-started days until leftover credits cannot buy another whole UTC day (360). A partial first UTC day of watch is unrelated to collect completeness. Watch does not change collect order.
+First collect after a new install covers yesterday via `/flights/all`, then resumes incomplete days oldest-first until leftover credits cannot buy another whole UTC day (360). A partial first UTC day of watch is unrelated to collect completeness. Watch does not change collect order.
 
 ## Layout
 
@@ -102,7 +102,7 @@ Production journal is **only** `/var/lib/adsb-trip-journal/trips.sqlite`. Do not
 Completeness is a **credit lock**, not a schema version. A binary that grows `trips` columns (`callsign`, airport-quality ints) does **not** re-GET complete days. To backfill:
 
 1. Check one gzip: `gzip -dc /var/lib/adsb-trip-journal/cache/flights_all/YYYY-MM-DD/00.json.gz | head` — if `"callsign"` is in the FlightObject, keep the cache.
-2. Unlock: `sudo -u adsb /opt/adsb-trip-journal/scripts/run-invalidate.sh --from YYYY-MM-DD --to YYYY-MM-DD` (keep-cache default). Next `collect.timer` newest-first walk replays gzips; **0 flights credits**.
+2. Unlock: `sudo -u adsb /opt/adsb-trip-journal/scripts/run-invalidate.sh --from YYYY-MM-DD --to YYYY-MM-DD` (keep-cache default). Next `collect.timer` replays gzips oldest-first; **0 flights credits**.
 3. To re-GET instead: add `--drop-cache` (360 flights-credits per UTC day).
 
 Forward-only purge (no unlock, no spend): drop the unit-test fixture and UTC days that never stored callsign **and** never stored `dep_airport_horiz_m`:
@@ -157,8 +157,8 @@ TAIL_TO_TICKER_SQLITE=/var/lib/tail-to-ticker/current/tail_to_ticker.sqlite
 ## Credit budget
 
 - Watch: ~**20** states-credits/poll × 144 ≈ **2,880**/day of the 4,000 **states** bucket (icao24 filter is 4/call × 5 chunks for a ~331-hex fleet). Independent of flights. Optional; collect does not spend this.
-- Collect: **12 × `/flights/all`** per UTC day of the **flights** bucket (**30**/slice measured 2026-09-03 = **360**/day). Host cap **3600** (CLI/laptop **800**). After yesterday, leftover credits fill **newer-first** history (whole UTC days). Do not start a never-started historical day unless remaining ≥ **360**; resume incomplete days. Cached slices cost 0. `--hex` does not shrink the cache. Ingest keeps the full FlightObject on mapped rows: `callsign` (label, often null) plus airport-estimate quality integers. Complete days are not re-GET unless an operator runs `invalidate`. Default `invalidate` keeps gzip caches so the next collect **replays** FlightObjects (no credits). `--drop-cache` re-GETs. `gc --apply` deletes fixture / pre-payload days without unlocking 12/12.
-- Tracks fallback when **either** OpenSky airport ident is missing, not in OurAirports, or farther than 8 km (tracks bucket). Successful (and empty) `/tracks` attempts are cached per slice so a 429 resume does not re-call the same `icao24+firstSeen`. Track `callsign` fills the trip only when the FlightObject had none. A tracks 429/5xx does **not** abort remaining `/flights/all` slices.
+- Collect: **12 × `/flights/all`** per UTC day of the **flights** bucket (**30**/slice measured 2026-09-03 = **360**/day). Host cap **3600** (CLI/laptop **800**). After yesterday is 12/12, leftover credits resume incomplete days oldest-first (whole UTC days). A tracks 429 finishes that UTC day and does not stamp later backlog days. Do not start a never-started historical day unless remaining ≥ **360**; resume incomplete days. Cached slices cost 0. `--hex` does not shrink the cache. Ingest keeps the full FlightObject on mapped rows: `callsign` (label, often null) plus airport-estimate quality integers. Complete days are not re-GET unless an operator runs `invalidate`. Default `invalidate` keeps gzip caches so the next collect **replays** FlightObjects (no credits). `--drop-cache` re-GETs. `gc --apply` deletes fixture / pre-payload days without unlocking 12/12.
+- Tracks fallback when **either** OpenSky airport ident is missing, not in OurAirports, or farther than 8 km (tracks bucket). Successful (and empty) `/tracks` attempts are cached per slice so a 429 resume does not re-call the same `icao24+firstSeen`. Track `callsign` fills the trip only when the FlightObject had none. A tracks 429/5xx does **not** abort the remaining `/flights/all` slices of that UTC day. Once yesterday is already complete, it does stop the walk before the next backlog day.
 
 ## Limits
 
