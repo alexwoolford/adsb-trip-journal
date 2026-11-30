@@ -67,7 +67,7 @@ enum Commands {
     },
     /// Snapshot the fleet and collect OpenSky /flights/all slices.
     Collect {
-        /// Oldest UTC date (inclusive). Omit to walk newest-first with no floor.
+        /// Oldest UTC date (inclusive). Omit for no floor. After yesterday is complete, incomplete days resume oldest-first.
         #[arg(long)]
         from: Option<String>,
         /// Newest UTC date (inclusive). Defaults to yesterday UTC.
